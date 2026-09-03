@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# OS/editor cruft
+.DS_Store
+.vscode/
+.idea/
+
+# Generated pipeline output (regenerate with examples/run_full_pipeline.py)
+examples/helix_pipeline_log.csv
+examples/helix_events_log.csv
+examples/helix_intersections.csv
