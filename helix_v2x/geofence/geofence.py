@@ -43,6 +43,11 @@ class Intersection:
     approach_radius_m: float = 300.0     # start PRIORITY request
     preempt_radius_m: float = 120.0      # escalate to PREEMPTION
     clearance_radius_m: float = 40.0     # inside this + moving away -> cleared
+    # Hysteresis margins (metres). Fused GPS/IMU positions jitter by a few
+    # metres, so single-tick "distance went up" tests flap between states.
+    pass_margin_m: float = 5.0           # moved this far back out after reaching clearance ring -> passed
+    leave_margin_m: float = 15.0         # moved this far away without reaching it -> turned away
+    exit_hysteresis_m: float = 20.0      # must be this far beyond approach radius to reset to OUTSIDE
     # Maps an approach bearing range (deg) to an IntersectionAccessPoint lane id.
     # e.g. {(315, 45): 1, (45, 135): 2, (135, 225): 3, (225, 315): 4}  (N/E/S/W)
     lane_bearing_map: dict = field(default_factory=lambda: {
@@ -83,7 +88,9 @@ class _TrackedIntersection:
     intersection: Intersection
     state: GeofenceState = GeofenceState.OUTSIDE
     last_distance_m: Optional[float] = None
+    min_distance_m: Optional[float] = None   # closest approach during the current pass
     active_request_id: Optional[int] = None
+    active_lane_id: Optional[int] = None     # lane the active request was made on
 
 
 class GeofenceEngine:
@@ -119,47 +126,66 @@ class GeofenceEngine:
             dist = haversine_distance_m(lat, lon, ix.latitude, ix.longitude)
             bearing_to_ix = bearing_deg(lat, lon, ix.latitude, ix.longitude)
             prev_state = tracked.state
-
-            if dist <= ix.clearance_radius_m and tracked.last_distance_m is not None \
-                    and dist > tracked.last_distance_m:
-                # Inside the clearance ring AND moving away -> cleared the intersection
-                new_state = GeofenceState.CLEARED
-            elif dist <= ix.preempt_radius_m:
-                new_state = GeofenceState.PREEMPTING
-            elif dist <= ix.approach_radius_m:
-                new_state = GeofenceState.APPROACHING
-            else:
-                new_state = GeofenceState.OUTSIDE
-
             event = GeofenceEvent.NO_CHANGE
             request_id = tracked.active_request_id
+            new_state = prev_state
 
-            if prev_state != GeofenceState.PREEMPTING and new_state == GeofenceState.PREEMPTING:
-                event = GeofenceEvent.ENTER_PREEMPT
-                if tracked.active_request_id is None:
+            if prev_state == GeofenceState.CLEARED:
+                # Latched: the pass is over and its request already cancelled.
+                # Stay CLEARED (no new requests on the outbound leg) until the
+                # vehicle is clearly outside the approach zone again.
+                if dist > ix.approach_radius_m + ix.exit_hysteresis_m:
+                    new_state = GeofenceState.OUTSIDE
+                    tracked.min_distance_m = None
+
+            elif prev_state == GeofenceState.OUTSIDE:
+                if dist <= ix.preempt_radius_m:
+                    new_state = GeofenceState.PREEMPTING
+                    event = GeofenceEvent.ENTER_PREEMPT
+                elif dist <= ix.approach_radius_m:
+                    new_state = GeofenceState.APPROACHING
+                    event = GeofenceEvent.ENTER_APPROACH
+                if event != GeofenceEvent.NO_CHANGE:
                     tracked.active_request_id = self._alloc_request_id()
-                request_id = tracked.active_request_id
-            elif prev_state == GeofenceState.OUTSIDE and new_state == GeofenceState.APPROACHING:
-                event = GeofenceEvent.ENTER_APPROACH
-                if tracked.active_request_id is None:
-                    tracked.active_request_id = self._alloc_request_id()
-                request_id = tracked.active_request_id
-            elif new_state == GeofenceState.CLEARED and prev_state in (
-                    GeofenceState.PREEMPTING, GeofenceState.APPROACHING):
-                event = GeofenceEvent.EXIT_CLEARED
-                request_id = tracked.active_request_id
-                tracked.active_request_id = None
-            elif prev_state != GeofenceState.OUTSIDE and new_state == GeofenceState.OUTSIDE:
-                # Left the geofence entirely without ever "clearing" (e.g. turned away)
-                event = GeofenceEvent.EXIT_CLEARED
-                request_id = tracked.active_request_id
-                tracked.active_request_id = None
+                    request_id = tracked.active_request_id
+                    tracked.min_distance_m = dist
+
+            else:  # APPROACHING or PREEMPTING: an active request exists
+                tracked.min_distance_m = min(tracked.min_distance_m or dist, dist)
+                closest = tracked.min_distance_m
+                reached_box = closest <= ix.clearance_radius_m
+                passed = reached_box and dist >= closest + ix.pass_margin_m
+                turned_away = (not reached_box) and dist >= closest + ix.leave_margin_m
+                left_zone = dist > ix.approach_radius_m + ix.exit_hysteresis_m
+
+                if passed or turned_away:
+                    new_state = GeofenceState.CLEARED
+                    event = GeofenceEvent.EXIT_CLEARED
+                elif left_zone:
+                    new_state = GeofenceState.OUTSIDE
+                    event = GeofenceEvent.EXIT_CLEARED
+                    tracked.min_distance_m = None
+                elif prev_state == GeofenceState.APPROACHING and dist <= ix.preempt_radius_m:
+                    # Escalate; never de-escalate PREEMPTING -> APPROACHING on jitter
+                    new_state = GeofenceState.PREEMPTING
+                    event = GeofenceEvent.ENTER_PREEMPT
+
+                if event == GeofenceEvent.EXIT_CLEARED:
+                    request_id = tracked.active_request_id
+                    tracked.active_request_id = None
 
             tracked.state = new_state
             tracked.last_distance_m = dist
 
             if event != GeofenceEvent.NO_CHANGE:
-                lane_id = ix.lane_for_bearing(bearing_to_ix)
+                if event == GeofenceEvent.EXIT_CLEARED and tracked.active_lane_id is not None:
+                    # cancel on the lane the request was made for, not the
+                    # outbound bearing the vehicle has after passing through
+                    lane_id = tracked.active_lane_id
+                    tracked.active_lane_id = None
+                else:
+                    lane_id = ix.lane_for_bearing(bearing_to_ix)
+                    tracked.active_lane_id = lane_id
                 updates.append(GeofenceUpdate(
                     intersection=ix,
                     event=event,

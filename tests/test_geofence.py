@@ -129,3 +129,58 @@ def test_no_events_when_stationary_far_away():
     updates2 = engine.update(lat, lon, heading_deg=0.0)
     assert updates1 == [] or all(u.event == GeofenceEvent.NO_CHANGE for u in updates1)
     assert updates2 == []
+
+
+def _north_of(m):
+    return offset_point(PUNE_INTERSECTION.latitude, PUNE_INTERSECTION.longitude, m, 0.0)
+
+
+def test_jitter_near_stop_bar_does_not_spawn_new_requests():
+    """Regression: noisy fused positions used to flip PREEMPT <-> CLEARED
+    every few ticks, allocating a fresh request id each time."""
+    engine = GeofenceEngine([PUNE_INTERSECTION])
+    events = []
+    for d in [200, 100, 50, 30, 20]:
+        events += engine.update(*approach_from_south(d), heading_deg=0.0)
+    # +/- 2 m jitter around 18-22 m south: never counts as passing through
+    for d in [18, 21, 19, 22, 18, 20, 17, 21]:
+        events += engine.update(*approach_from_south(d), heading_deg=0.0)
+    request_ids = {e.request_id for e in events}
+    assert len(request_ids) == 1
+    assert not any(e.event == GeofenceEvent.EXIT_CLEARED for e in events)
+
+
+def test_no_new_request_on_outbound_leg_after_clearing():
+    """Regression: after passing through, the vehicle is still inside the
+    120 m preempt ring on the far side; that must not re-trigger PREEMPT
+    (the RSU would deny it as a bearing mismatch)."""
+    engine = GeofenceEngine([PUNE_INTERSECTION])
+    events = []
+    for d in [250, 100, 30, 5]:
+        events += engine.update(*approach_from_south(d), heading_deg=0.0)
+    for d in [5, 15, 40, 80, 110, 200, 300]:
+        events += engine.update(*_north_of(d), heading_deg=0.0)
+    kinds = [e.event for e in events]
+    assert kinds == [GeofenceEvent.ENTER_APPROACH, GeofenceEvent.ENTER_PREEMPT, GeofenceEvent.EXIT_CLEARED]
+    # once well outside again, a fresh pass gets a fresh request
+    engine.update(*_north_of(400), heading_deg=180.0)
+    assert engine.state_of(1042) == GeofenceState.OUTSIDE
+
+
+def test_cancel_reports_lane_the_request_was_made_on():
+    engine = GeofenceEngine([PUNE_INTERSECTION])
+    engine.update(*approach_from_south(100), heading_deg=0.0)
+    engine.update(*approach_from_south(5), heading_deg=0.0)
+    cleared = engine.update(*_north_of(20), heading_deg=0.0)
+    assert cleared[0].event == GeofenceEvent.EXIT_CLEARED
+    assert cleared[0].lane_id == 1   # not lane 3 (bearing points back south)
+
+
+def test_turning_away_before_the_box_cancels_request():
+    engine = GeofenceEngine([PUNE_INTERSECTION])
+    engine.update(*approach_from_south(150), heading_deg=0.0)
+    engine.update(*approach_from_south(90), heading_deg=0.0)
+    # vehicle turns off and heads away: distance grows by > leave_margin_m
+    lat, lon = offset_point(PUNE_INTERSECTION.latitude, PUNE_INTERSECTION.longitude, -90, -60)
+    updates = engine.update(lat, lon, heading_deg=270.0)
+    assert updates and updates[0].event == GeofenceEvent.EXIT_CLEARED

@@ -181,3 +181,30 @@ def test_lane_id_preserved_through_grant():
     record, ssm = rsu.receive_srm(srm.encode(), bsm_for_correlation=make_responding_bsm())
     assert record.lane_id == 1
     assert ssm.granted_lane_id == 1
+
+
+def test_other_vehicle_cannot_cancel_someone_elses_grant():
+    rsu = make_rsu()
+    rsu.receive_srm(make_valid_srm(request_id=11).encode(), bsm_for_correlation=make_responding_bsm())
+    spoof = make_valid_srm(request_id=11)
+    spoof.request.request_type = PriorityRequestType.PREEMPTION_CANCELLATION
+    spoof.requestor.vehicle_id = 0x12345678
+    record, _ = rsu.receive_srm(spoof.encode())
+    assert record.status == PreemptionStatus.DENIED_NOT_OWNER
+    assert rsu.is_granted(INTERSECTION_ID, 11)
+
+
+def test_unregistered_intersection_is_denied():
+    rsu = make_rsu()
+    srm = make_valid_srm()
+    srm.request.intersection_id = 9999
+    record, _ = rsu.receive_srm(srm.encode(), bsm_for_correlation=make_responding_bsm())
+    assert record.status == PreemptionStatus.DENIED_UNKNOWN_INTERSECTION
+
+
+def test_bsm_from_a_different_vehicle_does_not_vouch_for_srm():
+    rsu = make_rsu()
+    bsm = make_responding_bsm()
+    bsm.temp_id = 0x0BADF00D
+    record, _ = rsu.receive_srm(make_valid_srm().encode(), bsm_for_correlation=bsm)
+    assert record.status == PreemptionStatus.DENIED_NOT_ACTIVELY_RESPONDING

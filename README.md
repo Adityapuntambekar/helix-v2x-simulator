@@ -66,7 +66,8 @@ helix_v2x/
       mock_rsu.py                     # MockRSU: decode/validate/grant-or-deny SRM preemption
     estimation/
       kalman_fusion.py                # 5-state Extended Kalman Filter (IMU predict / GPS update)
-      simulate_route.py               # synthetic noisy IMU+GPS route generator for the demo/dashboard
+      road_route.py                   # real road polyline (OSRM/OSM), resampling, curvature-aware speed limits
+      simulate_route.py               # noisy IMU+GPS drive along that road for the demo/dashboard
     utils/
       j2735_units.py                  # lat/lon/speed/heading scaling, haversine distance/bearing
   tests/
@@ -77,6 +78,7 @@ helix_v2x/
     test_mock_rsu.py
     test_kalman_fusion.py
     test_simulate_route.py
+    test_road_route.py                # ground truth stays on the road, junctions on route
     test_run_full_pipeline.py         # integration test against the REAL geofence/RSU modules
   examples/
     end_to_end_demo.py                # ambulance approach -> BSM/SRM -> RSU grant/deny, printed live
@@ -139,9 +141,19 @@ configure zones):
   `PRIORITY_REQUEST` (early warning)
 - `preempt_radius_m` (default 120 m) — crossing inward escalates to
   `PREEMPTION_REQUEST` (hard preemption)
-- `clearance_radius_m` (default 40 m) — once inside this ring **and**
-  moving away from the intersection, the engine emits `EXIT_CLEARED` and
-  the demo sends a `PREEMPTION_CANCELLATION`
+- `clearance_radius_m` (default 40 m) — once the vehicle has come within
+  this ring and then moved `pass_margin_m` (5 m) back out, it has passed
+  through: the engine emits `EXIT_CLEARED` and the demo sends a
+  `PREEMPTION_CANCELLATION` (on the lane the request was made for). A
+  vehicle that turns off before reaching the ring is cleared once it has
+  moved `leave_margin_m` (15 m) away from its closest approach.
+
+`CLEARED` is latched until the vehicle is `exit_hysteresis_m` (20 m)
+beyond the approach radius, so the outbound leg never re-triggers a
+request, and the margins absorb the few metres of jitter in a fused
+position. (Earlier versions decided "moving away" from a single tick's
+distance change, which made the state flap and send a new request every
+few ticks near the stop bar.)
 
 On every position update, the engine also resolves a `bearing_to_ix` and
 maps it to the correct **inbound lane id** via each intersection's
@@ -163,8 +175,11 @@ PRS/RSU would apply before trusting a request:
 1. **Structural validity** — the frame decodes as a well-formed SRM
    (`DENIED_MALFORMED` on truncated/corrupt frames).
 2. **Cancellation handling** — `PRIORITY_CANCELLATION` /
-   `PREEMPTION_CANCELLATION` requests are always honored against an active
-   grant.
+   `PREEMPTION_CANCELLATION` requests are honored only from the vehicle
+   that holds the grant (`DENIED_NOT_OWNER` otherwise), so a third party
+   can't cancel an ambulance's preemption by replaying its request id.
+   Requests for an intersection the RSU doesn't serve are
+   `DENIED_UNKNOWN_INTERSECTION`.
 3. **Requestor role** — only `EMERGENCY`, `FIRE`, or `ROAD_RESCUE`
    `BasicVehicleRole` values are authorized for preemption
    (`DENIED_INVALID_ROLE` otherwise).
@@ -179,6 +194,7 @@ PRS/RSU would apply before trusting a request:
    geometry (`DENIED_BEARING_MISMATCH`) — this is what stops a request
    claiming to approach from a lane the vehicle's heading doesn't support.
 7. **Active-response cross-check** — if a correlated BSM is supplied, its
+   `temp_id` must match the SRM's `vehicle_id` and its
    `SpecialVehicleExtensions.is_actively_responding()` must be true
    (`DENIED_NOT_ACTIVELY_RESPONDING`), matching NTCIP 1218 policy that
    preemption should only be granted to vehicles actively signaling an
@@ -197,7 +213,7 @@ pip install -r requirements.txt
 pytest -v
 ```
 
-119 unit/integration tests cover:
+133 unit/integration tests cover:
 
 - `test_special_vehicle_extensions.py` — packet round-trip for every
   siren/lightbar combination, truncated-data error handling.
@@ -234,10 +250,31 @@ python examples/end_to_end_demo.py
 Simulates an ambulance driving a straight line toward (and through) an
 intersection at ~55 km/h, printing every BSM tick, the geofence state
 machine transitions, and each SRM's grant/deny outcome as decoded by the
-mock RSU — including realistic denials (e.g. a request that fails the
-bearing/lane check after passing through and re-entering the geofence from
-the far side, which a spoofing vehicle might exploit but a real approach
-would not produce).
+mock RSU: a priority request, escalation to preemption, and a
+cancellation once the vehicle has cleared the intersection.
+
+## Simulated route: real roads
+
+The demo drives along a real road route instead of a straight line in a
+flat x/y plane (which, drawn on OpenStreetMap, cut across the Mula-Mutha
+river). `helix_v2x/estimation/road_route.py` embeds a ~2.3 km OSRM driving
+route up FC Road (Deccan Gymkhana → Ganeshkhind Road, Pune); the vehicle
+follows it with a speed limit that slows for curves and stops at the end,
+and the two demo intersections sit on real junctions of that route.
+
+To simulate a different route, fetch one once and pass it in (network
+needed for the fetch only):
+
+```python
+from helix_v2x.estimation.road_route import RoadPath, fetch_osrm_polyline
+from helix_v2x.estimation.simulate_route import generate_route
+
+pts = fetch_osrm_polyline((18.5074, 73.8077), (18.5590, 73.7868))  # (lat, lon) start, end
+df = generate_route(path=RoadPath.from_latlon(pts))
+```
+
+Intersections for a new route should be placed on it, e.g. with
+`RoadPath.nearest_point(lat, lon)`.
 
 ## Sensor-fusion pipeline + live dashboard
 

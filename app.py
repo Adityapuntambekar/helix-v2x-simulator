@@ -13,6 +13,7 @@ Data sources (generate first via `python examples/run_full_pipeline.py`):
     examples/helix_intersections.csv  -- static intersection geometry
 """
 
+import math
 import os
 import time
 
@@ -30,7 +31,9 @@ IX_PATH = os.path.join(DATA_DIR, "examples", "helix_intersections.csv")
 
 
 @st.cache_data
-def load_data():
+def load_data(_mtimes):
+    # _mtimes is part of the cache key: regenerating the CSVs (e.g. after a
+    # route change) invalidates the cache instead of showing stale data.
     df = pd.read_csv(LOG_PATH)
     events = pd.read_csv(EVENTS_PATH)
     ix = pd.read_csv(IX_PATH)
@@ -44,7 +47,7 @@ if not os.path.exists(LOG_PATH):
     )
     st.stop()
 
-df, events, ix_df = load_data()
+df, events, ix_df = load_data(tuple(os.path.getmtime(p) for p in (LOG_PATH, EVENTS_PATH, IX_PATH)))
 ix_df["intersection_id"] = ix_df["intersection_id"].astype(int)
 events["intersection_id"] = events["intersection_id"].astype(int)
 
@@ -156,6 +159,24 @@ with map_col:
         lat=[current.fused_lat], lon=[current.fused_lon], mode="markers",
         marker=dict(size=16, color="#dc2626", symbol="circle"), name="Ambulance (now)",
     ))
+    def _ring(lat0, lon0, radius_m, n=72):
+        lats, lons = [], []
+        for k in range(n + 1):
+            a = 2 * math.pi * k / n
+            lats.append(lat0 + math.degrees(radius_m * math.cos(a) / 6371000.0))
+            lons.append(lon0 + math.degrees(radius_m * math.sin(a) /
+                                            (6371000.0 * math.cos(math.radians(lat0)))))
+        return lats, lons
+
+    for _, row in ix_df.iterrows():
+        for radius_col, dash_color in (("approach_radius_m", "#f59e0b"), ("preempt_radius_m", "#ef4444")):
+            if radius_col in row.index:
+                rl, rn = _ring(row.lat, row.lon, row[radius_col])
+                fig_map.add_trace(go.Scattermap(
+                    lat=rl, lon=rn, mode="lines", line=dict(width=1, color=dash_color),
+                    opacity=0.5, hoverinfo="skip", showlegend=False,
+                ))
+
     for _, row in ix_df.iterrows():
         ix_id = int(row.intersection_id)
         col = f"geofence_state_ix{ix_id}"
@@ -165,7 +186,7 @@ with map_col:
             lat=[row.lat], lon=[row.lon], mode="markers+text",
             marker=dict(size=18, color=color, symbol="circle"),
             text=[f"IX{ix_id}"], textposition="top center",
-            name=f"Intersection {ix_id}",
+            name=f"IX{ix_id}: {row['name']}" if "name" in row.index else f"Intersection {ix_id}",
         ))
 
     fig_map.update_layout(

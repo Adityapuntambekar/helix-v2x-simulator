@@ -51,3 +51,14 @@ def test_pipeline_uses_real_geofence_state_labels():
     for ix_id in ix_df["intersection_id"]:
         col = f"geofence_state_ix{ix_id}"
         assert set(df[col].unique()).issubset(valid_labels)
+
+
+def test_one_clean_pass_per_intersection():
+    """Regression: geofence chatter used to send 7+ requests per
+    intersection, several of them denied on the outbound leg."""
+    df, events_df, ix_df, rsu = run_full_pipeline.run()
+    for ix_id in ix_df["intersection_id"]:
+        ev = events_df[events_df["intersection_id"] == ix_id]
+        assert list(ev["state"]) == ["APPROACH", "PREEMPT", "EXIT_CLEARED"]
+        assert ev["request_id"].nunique() == 1
+    assert not events_df["result"].str.startswith("DENIED").any()

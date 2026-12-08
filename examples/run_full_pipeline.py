@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import pandas as pd
 
 from helix_v2x.estimation.simulate_route import generate_route
+from helix_v2x.estimation.road_route import RoadPath, DEFAULT_ROUTE_JUNCTIONS
 from helix_v2x.geofence.geofence import GeofenceEngine, Intersection, GeofenceEvent, GeofenceState
 from helix_v2x.rsu.mock_rsu import MockRSU
 from helix_v2x.messages.bsm import BasicSafetyMessage
@@ -41,7 +42,6 @@ from helix_v2x.messages.special_vehicle_extensions import (
     SpecialVehicleExtensions, SirenUse, LightbarInUse, ResponseType, ResponderGroupAffected,
 )
 
-ORIGIN_LAT, ORIGIN_LON = 18.5204, 73.8567
 VEHICLE_ID = 0xA5B6C7D8
 
 # GeofenceState is an internal enum on the engine; the CSV/dashboard use these
@@ -54,45 +54,23 @@ STATE_LABELS = {
 }
 
 
-def latlon_offset(lat0, lon0, dx, dy):
-    R = 6371000.0
-    lat0_rad = math.radians(lat0)
-    lat = lat0 + math.degrees(dy / R)
-    lon = lon0 + math.degrees(dx / (R * math.cos(lat0_rad)))
-    return lat, lon
+def build_intersections(path: RoadPath | None = None) -> list[Intersection]:
+    """Signalized intersections at real junctions on the simulated road
+    route (OSRM maneuver points on FC Road), snapped onto the route polyline
+    so the vehicle genuinely drives through each one on an inbound lane.
 
-
-def build_intersections() -> list[Intersection]:
-    """Placed directly ON the synthetic route's actual ground track (see
-    generate_route: heading ~0 deg northbound until t~35s, then a turn to a
-    steady ~45 deg leg) so the vehicle genuinely drives down a real inbound
-    lane at each one, instead of only clipping the geofence radius
-    diagonally. Each lane_bearing_map range is centered on the bearing the
-    vehicle actually has to the intersection while truly approaching on that
-    lane, which is what let a first draft (intersections placed off to the
-    side of the path) produce spurious DENIED_BEARING_MISMATCH results even
-    though the geofence engine itself was working correctly -- the geometry
-    just didn't correspond to a real approach.
+    The default lane_bearing_map (N/E/S/W quadrants of bearing-to-
+    intersection) fits both: the ambulance approaches each heading roughly
+    north, i.e. on lane 1.
     """
-    # ix1 sits ahead on the northbound leg (~t=27s along the route, before the turn)
-    ix1_lat, ix1_lon = latlon_offset(ORIGIN_LAT, ORIGIN_LON, dx=0, dy=400)
-    # ix2 sits further along the post-turn ~45 deg leg
-    ix2_lat, ix2_lon = latlon_offset(ORIGIN_LAT, ORIGIN_LON, dx=550, dy=950)
-
-    ix1 = Intersection(
-        intersection_id=1, name="FC Road x JM Road",
-        latitude=ix1_lat, longitude=ix1_lon,
-        # vehicle approaches from the south (bearing-to-ix ~0 deg) on lane 1
-        lane_bearing_map={(330.0, 360.0): 1, (0.0, 30.0): 1, (30.0, 120.0): 2,
-                           (120.0, 210.0): 3, (210.0, 330.0): 4},
-    )
-    ix2 = Intersection(
-        intersection_id=2, name="Karve Road x Erandwane Bridge",
-        latitude=ix2_lat, longitude=ix2_lon,
-        # vehicle approaches from the southwest (bearing-to-ix ~45 deg) on lane 1
-        lane_bearing_map={(0.0, 90.0): 1, (90.0, 180.0): 2, (180.0, 270.0): 3, (270.0, 360.0): 4},
-    )
-    return [ix1, ix2]
+    path = path or RoadPath.default()
+    intersections = []
+    for ix_id, (name, lat, lon) in enumerate(DEFAULT_ROUTE_JUNCTIONS, start=1):
+        slat, slon, _ = path.nearest_point(lat, lon)
+        intersections.append(Intersection(
+            intersection_id=ix_id, name=name, latitude=slat, longitude=slon,
+        ))
+    return intersections
 
 
 def _outward_bearings_from_lane_map(ix: Intersection) -> dict:
@@ -111,9 +89,15 @@ def _outward_bearings_from_lane_map(ix: Intersection) -> dict:
     outward: dict = {}
     for (low, high), lane_id in ix.lane_bearing_map.items():
         mid = (low + high) / 2.0
-        outward.setdefault(lane_id, []).append((mid + 180.0) % 360.0)
-    # average duplicate ranges mapping to the same lane (e.g. wrap-around split)
-    return {lane_id: sum(vals) / len(vals) for lane_id, vals in outward.items()}
+        outward.setdefault(lane_id, []).append(math.radians((mid + 180.0) % 360.0))
+    # Combine duplicate ranges for the same lane (e.g. a wrap-around split)
+    # with a CIRCULAR mean: an arithmetic mean of 350 and 10 deg would give
+    # 180 deg, the exact opposite direction.
+    return {
+        lane_id: math.degrees(math.atan2(sum(math.sin(v) for v in vals),
+                                         sum(math.cos(v) for v in vals))) % 360.0
+        for lane_id, vals in outward.items()
+    }
 
 
 def build_rsu(intersections: list[Intersection]) -> MockRSU:
@@ -161,9 +145,10 @@ def make_bsm(msg_cnt: int, second: int, lat: float, lon: float, heading_deg: flo
 
 
 def run():
-    df = generate_route(origin_lat=ORIGIN_LAT, origin_lon=ORIGIN_LON, duration_s=90.0)
+    path = RoadPath.default()
+    df = generate_route(path=path)   # drives the whole route along real roads
 
-    intersections = build_intersections()
+    intersections = build_intersections(path)
     engine = GeofenceEngine(intersections)
     rsu = build_rsu(intersections)
 
