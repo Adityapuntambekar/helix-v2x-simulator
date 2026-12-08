@@ -61,6 +61,8 @@ class PreemptionStatus(Enum):
     DENIED_NOT_ACTIVELY_RESPONDING = auto()
     DENIED_MALFORMED = auto()
     CANCELLED = auto()
+    DENIED_NOT_OWNER = auto()          # cancellation from a vehicle that doesn't hold the grant
+    DENIED_UNKNOWN_INTERSECTION = auto()
 
 
 @dataclass
@@ -176,16 +178,28 @@ class MockRSU:
         # 1. Cancellation short-circuits validation -- always honored if a grant exists
         if srm.request.request_type in (PriorityRequestType.PRIORITY_CANCELLATION,
                                          PriorityRequestType.PREEMPTION_CANCELLATION):
-            self.active_grants.pop((intersection_id, request_id), None)
+            # Only the vehicle that holds a grant may cancel it; otherwise any
+            # radio in range could knock an ambulance's preemption off by
+            # replaying its request id with a cancellation type.
+            key = (intersection_id, request_id)
+            grant = self.active_grants.get(key)
+            if grant is not None and grant.vehicle_id != srm.requestor.vehicle_id:
+                cancel_status = PreemptionStatus.DENIED_NOT_OWNER
+                cancel_reason = (f"vehicle {srm.requestor.vehicle_id:#x} tried to cancel a grant "
+                                 f"held by {grant.vehicle_id:#x}")
+            else:
+                self.active_grants.pop(key, None)
+                cancel_status = PreemptionStatus.CANCELLED
+                cancel_reason = "cancellation processed"
             record = PreemptionRecord(
                 request_id=request_id, vehicle_id=srm.requestor.vehicle_id,
-                intersection_id=intersection_id, status=PreemptionStatus.CANCELLED,
+                intersection_id=intersection_id, status=cancel_status,
                 decoded_latitude=lat, decoded_longitude=lon,
                 decoded_speed_mps=speed, decoded_heading_deg=heading,
-                lane_id=lane_id, reason="cancellation processed",
+                lane_id=lane_id, reason=cancel_reason,
             )
             self.log.append(record)
-            return record, SignalStatusMessage(intersection_id, request_id, PreemptionStatus.CANCELLED)
+            return record, SignalStatusMessage(intersection_id, request_id, cancel_status)
 
         # 2. Requestor role check
         role = srm.requestor.requestor_type.role
@@ -195,6 +209,11 @@ class MockRSU:
 
         # 3. Distance sanity check against RSU's known intersection location
         cfg = self._intersections.get(intersection_id)
+        if status == PreemptionStatus.GRANTED and cfg is None:
+            # Previously an unregistered intersection id skipped the distance
+            # and bearing checks entirely and was GRANTED.
+            status = PreemptionStatus.DENIED_UNKNOWN_INTERSECTION
+            reason = f"intersection {intersection_id} is not served by this RSU"
         if status == PreemptionStatus.GRANTED and cfg is not None:
             dist = haversine_distance_m(lat, lon, cfg.latitude, cfg.longitude)
             if dist > MAX_REQUESTOR_DISTANCE_M:
@@ -215,7 +234,10 @@ class MockRSU:
         # 6. SpecialVehicleExtensions cross-check (siren + lightbar active), if BSM supplied
         if status == PreemptionStatus.GRANTED and bsm_for_correlation is not None:
             ext = bsm_for_correlation.special_vehicle_ext
-            if ext is None or not ext.is_actively_responding():
+            if bsm_for_correlation.temp_id != srm.requestor.vehicle_id:
+                status = PreemptionStatus.DENIED_NOT_ACTIVELY_RESPONDING
+                reason = "correlated BSM temp_id does not match SRM vehicle_id"
+            elif ext is None or not ext.is_actively_responding():
                 status = PreemptionStatus.DENIED_NOT_ACTIVELY_RESPONDING
                 reason = "BSM SpecialVehicleExtensions do not show active siren+lightbar response"
 

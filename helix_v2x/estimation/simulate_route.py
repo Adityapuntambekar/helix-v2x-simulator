@@ -1,7 +1,8 @@
 """
 helix_v2x.estimation.simulate_route
 
-Generates a synthetic ambulance drive: ground-truth path, noisy GPS fixes
+Generates a synthetic ambulance drive along a real road polyline
+(see road_route.py): ground-truth path, noisy GPS fixes
 (5 Hz) with an injected dropout zone, and noisy IMU readings (100 Hz), then
 runs KalmanFusion over it. Produces a logged DataFrame consumed by the
 Streamlit dashboard AND directly usable as input to GeofenceEngine.update().
@@ -13,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from helix_v2x.estimation.kalman_fusion import KalmanFusion, KalmanConfig
+from helix_v2x.estimation.road_route import RoadPath
 
 IMU_HZ = 100.0
 GPS_HZ = 5.0
@@ -26,28 +28,54 @@ def latlon_offset(lat0, lon0, dx, dy):
     return lat, lon
 
 
-def generate_route(origin_lat=18.5204, origin_lon=73.8567,
-                    duration_s=90.0, cruise_speed_mps=15.0, seed=42):
+def generate_route(origin_lat=None, origin_lon=None, duration_s=None,
+                   cruise_speed_mps=15.0, seed=42, path: RoadPath | None = None,
+                   dropout_window_s=(50.0, 62.0)):
+    """Simulate an ambulance driving along a real road polyline.
+
+    path:       RoadPath to follow. Defaults to RoadPath.default() (FC Road,
+                Pune), so the ground truth stays on actual streets.
+    origin_*:   local tangent-plane origin for the EKF; defaults to the
+                path's start point.
+    duration_s: fixed simulation length. None (default) runs until the
+                vehicle has driven the whole route and stopped.
+    """
     rng = np.random.default_rng(seed)
+    if path is None:
+        path = RoadPath.default()
+    if origin_lat is None or origin_lon is None:
+        origin_lat, origin_lon = path.origin_lat, path.origin_lon
+    if (origin_lat, origin_lon) != (path.origin_lat, path.origin_lon):
+        # re-project the path around the requested origin so every frame agrees
+        lat_p, lon_p = path.to_latlon(path.x, path.y)
+        path = RoadPath.from_latlon(list(zip(lat_p, lon_p)), origin_lat, origin_lon)
     dt_imu = 1.0 / IMU_HZ
-    n_imu = int(duration_s * IMU_HZ)
+
+    # --- kinematics: follow a curvature-aware speed limit along the road ---
+    v_limit = path.speed_limit_profile(cruise_speed_mps)
+    max_accel, max_decel = 2.0, 3.0
+    s_hist, v_hist = [0.0], [0.0]
+    s, v = 0.0, 0.0
+    max_steps = int((duration_s if duration_s is not None else 3600.0) * IMU_HZ)
+    stopped_steps = 0
+    while len(s_hist) < max_steps:
+        target = float(np.interp(s, path.s, v_limit))
+        if s >= path.length_m - 0.5:
+            target = 0.0
+        v = v + float(np.clip(target - v, -max_decel * dt_imu, max_accel * dt_imu))
+        v = max(v, 0.0)
+        s = min(s + v * dt_imu, path.length_m)
+        s_hist.append(s); v_hist.append(v)
+        if duration_s is None:
+            stopped_steps = stopped_steps + 1 if (v < 0.05 and s > 1.0) else 0
+            if stopped_steps >= int(2.0 * IMU_HZ):   # parked for 2 s at the end
+                break
+    s_arr, speed_profile = np.array(s_hist), np.array(v_hist)
+    n_imu = len(s_arr)
     t = np.arange(n_imu) * dt_imu
 
-    speed_profile = np.piecewise(
-        t, [t < 8, (t >= 8) & (t < 70), t >= 70],
-        [lambda t: cruise_speed_mps * (t / 8), cruise_speed_mps,
-         lambda t: np.maximum(cruise_speed_mps * (1 - (t - 70) / 20), 2.0)]
-    )
-    heading_profile_deg = np.full_like(t, 0.0)
-    turn_mask = (t >= 35) & (t < 45)
-    heading_profile_deg[turn_mask] = np.linspace(0, 45, np.sum(turn_mask))
-    heading_profile_deg[t >= 45] = 45.0
-
-    heading_rad = np.radians(heading_profile_deg)
-    vx_true = speed_profile * np.sin(heading_rad)
-    vy_true = speed_profile * np.cos(heading_rad)
-    x_true = np.cumsum(vx_true) * dt_imu
-    y_true = np.cumsum(vy_true) * dt_imu
+    x_true, y_true, heading_rad = path.sample(s_arr)
+    heading_profile_deg = np.degrees(heading_rad) % 360.0
 
     accel_true = np.gradient(speed_profile, dt_imu)
     gyro_true = np.gradient(heading_rad, dt_imu)
@@ -58,14 +86,10 @@ def generate_route(origin_lat=18.5204, origin_lon=73.8567,
 
     gps_step = int(IMU_HZ / GPS_HZ)
     gps_idx = np.arange(0, n_imu, gps_step)
-    dropout_start, dropout_end = 50.0, 62.0
+    dropout_start, dropout_end = dropout_window_s
     gps_pos_noise_std = 3.0
 
-    lats_true, lons_true = [], []
-    for xi, yi in zip(x_true, y_true):
-        lat, lon = latlon_offset(origin_lat, origin_lon, xi, yi)
-        lats_true.append(lat); lons_true.append(lon)
-    lats_true, lons_true = np.array(lats_true), np.array(lons_true)
+    lats_true, lons_true = path.to_latlon(x_true, y_true)
 
     gps_records = {}
     for i in gps_idx:
@@ -125,4 +149,4 @@ def generate_route(origin_lat=18.5204, origin_lon=73.8567,
 if __name__ == "__main__":
     df = generate_route()
     df.to_csv("helix_route_log.csv", index=False)
-    print(df[["fused_error_m"]].describe())
+    print(df[["fused_error_m"]].describe())
